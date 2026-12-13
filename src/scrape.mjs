@@ -3,7 +3,8 @@
 // into the Supabase database that the web page reads.
 import { CFG, log, requireEnv, loadStore, saveStore, launchBrowser, newPage, ensureAi, signIn, rpc } from './common.mjs';
 import { lastHoursWindow, inWindow } from './window.mjs';
-import { postJobs } from './poster.mjs';
+import { postJobs, fillMissingEmails } from './poster.mjs';
+import { unlockClient } from './unlock.mjs';
 
 const BASE = CFG.sourceUrl;
 
@@ -53,43 +54,17 @@ async function scrapeDetail(page, id, { unlock }) {
     const seeFull = page.getByRole('button', { name: /See full requirement/i });
     if (await seeFull.count()) await seeFull.first().click().catch(() => {});
 
-    const unlockedBtn = page.getByRole('button', { name: /^\s*Unlocked\s*$/i });
-    let unlocked = (await unlockedBtn.count()) > 0;
+    // The contact details arriving from the site's server is the surest sign of an unlocked post.
+    const hasContacts = () => (Array.isArray(contactJson) ? contactJson.length > 0 : !!contactJson);
+    let unlocked = (await page.getByRole('button', { name: /^\s*Unlocked\s*$/i }).count()) > 0;
     let unlockResult = unlocked ? 'already' : 'skipped';
-
-    if (!unlocked && unlock) {
-      const chat = page.getByRole('button', { name: /Chat with client/i });
-      if (await chat.count()) {
-        await chat.first().click();
-        const confirm = page.getByRole('button', { name: /Unlock for \d+ Stars/i });
-        const plans = page.getByRole('link', { name: /plans|get more|top up|buy/i });
-        await Promise.race([
-          confirm.first().waitFor({ timeout: 15_000 }),
-          plans.first().waitFor({ timeout: 15_000 }),
-        ]).catch(() => {});
-        if (await confirm.count()) {
-          await confirm.first().click();
-          try {
-            await page.getByRole('heading', { name: /Client contact details/i }).waitFor({ timeout: 20_000 });
-            await page.getByText('Loading…', { exact: true }).waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
-            unlocked = true;
-            unlockResult = 'unlocked';
-          } catch {
-            const toast = await page.locator('[data-sonner-toast]').allInnerTexts().catch(() => []);
-            unlockResult = /not enough/i.test(toast.join(' ')) ? 'not-enough-stars' : `failed: ${toast.join(' | ') || 'no contact section'}`;
-          }
-        } else {
-          unlockResult = 'not-enough-stars';
-          await page.keyboard.press('Escape').catch(() => {});
-        }
-      } else {
-        unlockResult = 'no-chat-button';
-      }
-    }
+    let seen;
+    if (!unlocked && unlock) ({ unlocked, result: unlockResult, seen } = await unlockClient(page, hasContacts));
 
     if (unlocked) {
-      await page.getByRole('heading', { name: /Client contact details/i }).waitFor({ timeout: 10_000 }).catch(() => {});
+      await page.getByRole('heading', { name: /contact details/i }).first().waitFor({ timeout: 10_000 }).catch(() => {});
       await page.getByText('Loading…', { exact: true }).waitFor({ state: 'detached', timeout: 10_000 }).catch(() => {});
+      for (let i = 0; i < 10 && !hasContacts(); i++) await page.waitForTimeout(500);
     }
 
     const dom = await page.evaluate(() => {
@@ -101,8 +76,8 @@ async function scrapeDetail(page, id, { unlock }) {
         .filter((l) => /^(mailto:|tel:)/i.test(l.href) || /wa\.me|whatsapp/i.test(l.href) ||
           (/^https?:\/\//i.test(l.href) && new URL(l.href).host !== location.host));
       let contactText = null;
-      const h = [...main.querySelectorAll('h2')].find((x) => /Client contact details/i.test(x.innerText));
-      if (h) contactText = h.parentElement.innerText.replace(/^Client contact details\s*/i, '').trim();
+      const h = [...main.querySelectorAll('h2')].find((x) => /contact details/i.test(x.innerText));
+      if (h) contactText = h.parentElement.innerText.replace(/^.*contact details\s*/i, '').trim();
       return { text, links, contactText };
     });
 
@@ -110,6 +85,7 @@ async function scrapeDetail(page, id, { unlock }) {
       url,
       unlocked,
       unlockResult,
+      ...(seen ? { seen: seen.slice(0, 20) } : {}),
       pageText: dom.text,
       contactText: dom.contactText,
       contactLinks: dom.links,
@@ -142,6 +118,7 @@ async function main() {
   const browser = await launchBrowser();
   const page = await newPage(browser);
   const run = { at: new Date().toISOString(), new: 0, unlocked: 0, notes: [] };
+  const problems = []; // anything here turns the run red on GitHub and shows a banner on the page
   let feedOk = false;
 
   try {
@@ -162,15 +139,14 @@ async function main() {
     );
     for (const it of Object.values(store.items)) store.fingerprints[fingerprint(it.row)] ??= it.firstSeenAt;
 
+    // Posts captured earlier pick up changes such as open → closed.
+    for (const row of rows) if (store.items[row.id]) store.items[row.id].row = row;
+
     const todays = rows.filter((r) => inWindow(r.created_at, win));
     const newIds = [];
     let dupes = 0;
     for (const row of todays) {
-      const existing = store.items[row.id];
-      if (existing) {
-        existing.row = row; // picks up status changes like open → closed
-        continue;
-      }
+      if (store.items[row.id]) continue;
       const fp = fingerprint(row);
       if (store.fingerprints[fp]) { dupes++; continue; }
       store.fingerprints[fp] = run.at;
@@ -181,36 +157,57 @@ async function main() {
     log(`${store.window}: ${todays.length} posts in window, ${newIds.length} new, ${dupes} duplicates skipped.`);
 
     // Decide which posts get a detail visit this run.
-    // A post that is already scraped and unlocked is never opened again.
-    const shouldVisit = (it) =>
-      it.row.status === 'open' &&
-      inWindow(it.row.created_at, win) &&
-      (!it.detail || (CFG.autoUnlock && !it.detail.unlocked && it.detail.unlockResult !== 'no-chat-button'));
+    // A post that is already scraped and unlocked is never opened again. One that is still
+    // locked is retried on every run for 7 days, so an outage or a site change heals itself.
+    const shouldVisit = (it) => {
+      if (!it.detail) return it.row.status === 'open' && inWindow(it.row.created_at, win);
+      if (!CFG.autoUnlock || it.detail.unlocked) return false;
+      // Closed on the source: only worth a few tries, and only if it is on the job board.
+      return it.row.status === 'open' || (!!it.post?.postedAt && (it.closedTries ?? 0) < 3);
+    };
     const queue = Object.values(store.items)
       .filter(shouldVisit)
       .sort((a, b) => String(b.row.created_at).localeCompare(String(a.row.created_at)));
 
     let unlocksLeft = CFG.autoUnlock ? CFG.maxUnlocksPerRun : 0;
     let outOfStars = false;
+    let failsInRow = 0; // after 5 in a row the site has probably changed: stop trying this run
+    let failed = 0;
+    let lastFail = null;
     for (const it of queue) {
-      const wantUnlock = unlocksLeft > 0 && !outOfStars;
+      const wantUnlock = unlocksLeft > 0 && !outOfStars && failsInRow < 5;
       if (it.detail && !wantUnlock) continue; // already scraped, nothing more to do now
       log(`→ post ${it.id.slice(0, 8)} unlock=${wantUnlock}`);
       try {
         const detail = await scrapeDetail(page, it.id, { unlock: wantUnlock });
         it.detail = detail;
+        if (wantUnlock) {
+          if (detail.unlocked) { failsInRow = 0; delete it.closedTries; }
+          else if (it.row.status !== 'open') it.closedTries = (it.closedTries ?? 0) + 1;
+          else if (detail.unlockResult !== 'not-enough-stars') { failsInRow++; failed++; lastFail = detail; }
+        }
         if (detail.unlockResult === 'unlocked') { unlocksLeft--; run.unlocked++; }
         if (detail.unlockResult === 'not-enough-stars') { outOfStars = true; run.notes.push('Out of Stars'); }
         log(`   ${detail.unlockResult}`);
       } catch (e) {
-        log(`   error: ${e.message}`);
+        log(`   error: ${e.message.split('\n')[0]}`);
         run.notes.push(`${it.id}: ${e.message}`);
+        if (it.row.status !== 'open') it.closedTries = (it.closedTries ?? 0) + 1;
+        else failsInRow++;
       }
       await page.waitForTimeout(1500 + Math.random() * 1500); // be gentle
     }
     if (CFG.autoUnlock && unlocksLeft === 0 && queue.some((it) => !it.detail?.unlocked)) {
       run.notes.push(`Unlock cap (${CFG.maxUnlocksPerRun}) reached; remaining posts will unlock next run.`);
     }
+
+    if (failed) {
+      // Button texts go to the private run log only; they show at a glance what changed.
+      const what = `${failed} open post(s) could not be unlocked (${lastFail.unlockResult})`;
+      run.notes.push(`${what}. Buttons on the page: ${(lastFail.seen ?? []).join(' | ') || 'none'}`);
+      problems.push(what);
+    }
+    if (outOfStars) problems.push('Out of Stars');
 
     await ensureAi(store, run);
 
@@ -219,15 +216,20 @@ async function main() {
       await saveStore(store); // keep the scrape safe even if posting crashes
       try {
         await postJobs(page, store, { limit: CFG.maxPostsPerRun, run });
+        // Jobs that went up before their client was unlocked get their email now.
+        await fillMissingEmails(page, store, { run });
+        if (run.boardErrors) problems.push(`${run.boardErrors} job board step(s) failed`);
       } catch (e) {
         // A posting problem must not lose the scrape; posts left over are retried next run.
         const msg = e.message.split('\n')[0];
         log('Job board step failed.');
         run.notes.push(`Posting failed: ${msg}`);
+        problems.push('Posting to the job board failed');
       }
     }
   } catch (e) {
     run.notes.push(`FATAL: ${e.message}`);
+    problems.push('The run stopped early');
     await page.screenshot({ path: 'error.png', fullPage: true }).catch(() => {});
     throw e;
   } finally {
@@ -239,12 +241,17 @@ async function main() {
         run.notes.push(`Retry ${id.slice(0, 8)}: ${it.post?.postedAt ? (it.post.note || 'posted') : 'not posted'}`);
         delete it.retry;
       }
+      if (problems.length) run.problems = problems;
       store.runs = [run, ...(store.runs ?? [])].slice(0, 200);
       await saveStore(store);
       if (pending.length) {
         await rpc('minuty_done', { p_ids: pending.map((r) => r.id), p_result: feedOk ? 'done' : 'run failed' }).catch(() => {});
       }
       log('Saved.', JSON.stringify({ ...run, notes: run.notes.length }), run.notes.length ? '(details on the web page, Runs tab)' : '');
+      if (problems.length) {
+        log(`PROBLEMS: ${problems.join('; ')}`);
+        process.exitCode = 1; // everything is saved; a red run makes GitHub send its failure email
+      }
     }
   }
 }

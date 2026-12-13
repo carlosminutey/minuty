@@ -71,7 +71,7 @@ jobs:
       # GitHub pauses scheduled workflows after 60 days without commits, so a main run
       # touches a heartbeat file once a week.
       - name: Weekly heartbeat
-        if: steps.check.outputs.due == 'true'
+        if: always() && steps.check.outputs.due == 'true'
         run: |
           f=.github/heartbeat
           last=$(cat $f 2>/dev/null || echo 0)

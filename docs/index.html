@@ -91,6 +91,9 @@
   .link.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
   .empty { text-align: center; color: var(--muted); padding: 40px 0; }
 
+  .alarm { margin: 12px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--new-soft); color: var(--new); font-size: 13px; overflow-wrap: anywhere; }
+  .alarm b { display: block; }
+
   /* Run log */
   .run { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 8px 0; font-size: 13px; }
   .run .nums { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); }
@@ -129,6 +132,7 @@
     <div id="days" class="scroller"></div>
   </div></div>
   <div class="wrap">
+    <div id="alarm" class="alarm hidden"></div>
     <section id="view-posts">
       <div id="stats" class="stats"></div>
       <div id="filters" class="scroller"></div>
@@ -355,6 +359,12 @@ async function render() {
   $('#view-runs').classList.toggle('hidden', VIEW !== 'runs');
   const last = STATE.runs?.[0];
   $('#updated').textContent = `checked ${ago(STATE.updatedAt)}`;
+  // Red banner: the last full run had a problem, or no full run has happened for a while.
+  const full = (STATE.runs || []).find((r) => r.kind !== 'post');
+  const late = full && Date.now() - new Date(full.at) > 6 * 36e5;
+  const alarm = full?.problems?.length ? full.problems : late ? [`Last full run was ${ago(full.at)}; it should run every 3 hours.`] : [];
+  $('#alarm').classList.toggle('hidden', !alarm.length);
+  $('#alarm').innerHTML = alarm.length ? '<b>Needs attention</b>' + alarm.map(esc).join('<br>') : '';
   const waitingReqs = (STATE.requests || []).filter((r) => !r.done_at);
   $('#req').textContent = waitingReqs.length
     ? `${waitingReqs.length} request${waitingReqs.length > 1 ? 's' : ''} waiting · starts within ~10 min`
@@ -365,7 +375,7 @@ async function render() {
     $('#days').classList.add('hidden');
     $('#runs').innerHTML = (STATE.runs || []).map((r) => `<div class="run">
       <b>${esc(istDateTime(r.at))}</b> <span class="meta">${r.kind === 'post' ? 'post only' : 'scrape'}</span>
-      <div class="nums"><span>new <b>${r.new ?? 0}</b></span><span>unlocked <b>${r.unlocked ?? 0}</b></span><span>rewritten <b>${r.rewritten ?? 0}</b></span><span>posted <b>${r.posted ?? 0}</b></span></div>
+      <div class="nums"><span>new <b>${r.new ?? 0}</b></span><span>unlocked <b>${r.unlocked ?? 0}</b></span><span>rewritten <b>${r.rewritten ?? 0}</b></span><span>posted <b>${r.posted ?? 0}</b></span>${r.emailsAdded ? `<span>emails added <b>${r.emailsAdded}</b></span>` : ''}</div>
       ${r.notes?.length ? `<div class="notes">${r.notes.map(esc).join('<br>')}</div>` : ''}
     </div>`).join('') || '<div class="empty">No runs yet.</div>';
     return;

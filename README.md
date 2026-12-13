@@ -21,6 +21,12 @@ The site addresses and logins are never in the code. They live in GitHub Secrets
 - **AI:** each post is sent to Groq **once**. A post that already has a rewrite is never sent again, so no tokens are wasted.
 - **Posting:** a permanent record of posted jobs (by ID and by content, kept 30 days) stops reposting. As a backup, a job whose title is already on the job board is skipped.
 
+## When something breaks
+- **Buttons are found by meaning** (a Stars price, or words like chat / connect / contact / unlock), not one exact text, so a renamed button keeps working. See `src/unlock.mjs`.
+- **It heals itself:** a post that could not be unlocked is retried on every run for 7 days, and once its email is found, the job already on the board is edited to include it. `npm run post -- --emails` does only that step.
+- **It tells you:** if unlocking or posting fails, everything is still saved, but the GitHub run is marked failed and the web page shows a red banner. The Runs tab lists the button texts that were on the page.
+- Posts that are already closed on the source cannot be unlocked any more.
+
 ## AI rewrite (Groq)
 - Rules go in `prompts/rewrite-rules.md`. Groq returns a new title, a new description, a duration and a client location.
 - **10 description layouts** are in `prompts/formats.md`: paragraphs only, casual, dashes with no titles, headings with bullets, numbered steps, short and direct, story first, Q&A, paragraph plus skills line, and mixed. Each new post gets the next layout, and post 11 loops back to layout 1. Edit or add layouts freely.

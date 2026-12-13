@@ -65,8 +65,9 @@ export async function rpc(name, args = {}) {
 
 // State (records, run log, rotation) plus the posts of today and yesterday (IST), which is
 // all the 24-hour window can touch, plus any extra ids asked for. Null on the very first run.
+const LOAD_DAYS = 7; // how far back locked or unposted posts are retried automatically
 export async function loadStore({ ids = [] } = {}) {
-  const res = await rpc('minuty_load', { p_days: 2, p_ids: ids });
+  const res = await rpc('minuty_load', { p_days: LOAD_DAYS, p_ids: ids });
   if (!res.state && !Object.keys(res.items ?? {}).length) return null;
   return { ...(res.state ?? {}), items: res.items ?? {} };
 }
